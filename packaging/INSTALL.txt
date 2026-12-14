@@ -1,0 +1,37 @@
+PIANOSPACE - INSTALL (macOS)
+============================
+
+1. Copy the plug-ins
+
+   Pianospace.vst3       ->  ~/Library/Audio/Plug-Ins/VST3/
+   Pianospace.component  ->  ~/Library/Audio/Plug-Ins/Components/
+   Pianospace.app        ->  /Applications  (optional standalone app)
+
+   In Finder, press Cmd+Shift+G and paste the folder path to get there.
+
+2. Allow them to run
+
+   These builds aren't notarised by Apple, so macOS blocks them at first.
+   Open Terminal and run:
+
+   xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/Pianospace.vst3 ~/Library/Audio/Plug-Ins/Components/Pianospace.component
+
+   (Add /Applications/Pianospace.app to the end if you installed the app.)
+
+3. Get the piano samples (about 800 MB, one time)
+
+   In Terminal, from this folder:
+
+   ./get-samples.sh
+
+   They go to ~/Music/Pianospace/SalamanderGrandPiano, where Pianospace
+   looks by default. To keep them elsewhere, pass a folder to the script
+   and then use "Samples folder..." in the plug-in.
+
+4. Rescan in Ableton Live
+
+   Settings > Plug-Ins: turn on "Use Audio Units v2" and/or "Use VST3
+   Plug-in System Folders", then click Rescan. Pianospace shows up under
+   Plug-ins > Jon Pape.
+
+Samples: Salamander Grand Piano V3 by Alexander Holm, CC-BY 3.0.
