@@ -1,34 +1,82 @@
 #include "SampleLoader.h"
 #include "SalamanderMap.h"
+#include "RhodesMap.h"
+#include "SfzReader.h"
 
 #include <algorithm>
 #include <cmath>
-#include <mutex>
 #include <thread>
 
 namespace pianospace
 {
+
+juce::StringArray instrumentNames()
+{
+    return { "Grand Piano", "Rhodes" };
+}
 
 juce::StringArray qualityNames()
 {
     return { "Light: 4 layers", "Standard: 8 layers", "Full: 16 layers" };
 }
 
-SampleData* PianoSound::sampleForVelocity (int velocity) const noexcept
+const Region* InstrumentSound::findRegion (int note, int velocity) const noexcept
 {
-    if (layers.empty())
-        return nullptr;
+    const Region* fallback = nullptr;
+    int fallbackDistance = 1000;
 
-    for (const auto& layer : layers)
-        if (velocity <= layer.hiVelocity)
-            return layer.sample.get();
+    for (const auto& r : regions)
+    {
+        if (note < r.loKey || note > r.hiKey)
+            continue;
 
-    return layers.back().sample.get();
+        if (velocity >= r.loVel && velocity <= r.hiVel)
+            return &r;
+
+        // No exact velocity match (e.g. a layer failed to load): use the
+        // nearest layer for this key instead of going silent.
+        const int distance = velocity < r.loVel ? r.loVel - velocity : velocity - r.hiVel;
+        if (distance < fallbackDistance)
+        {
+            fallbackDistance = distance;
+            fallback = &r;
+        }
+    }
+
+    return fallback;
 }
 
 namespace
 {
-    std::vector<int> layersFor (Quality q)
+    // A sample file to decode.
+    struct Job
+    {
+        juce::File file;
+        double maxSeconds;
+        SampleData::Ptr result;
+    };
+
+    // What a load is going to build, before any audio is decoded.
+    struct Plan
+    {
+        std::vector<Job> jobs;
+        std::vector<std::pair<Region, size_t>> regions;      // region + job index
+        std::vector<std::pair<int, size_t>> releaseNoise;    // key + job index
+
+        // Files shared by several regions are decoded once.
+        size_t addJob (const juce::File& file, double maxSeconds)
+        {
+            for (size_t i = 0; i < jobs.size(); ++i)
+                if (jobs[i].file == file)
+                    return i;
+
+            jobs.push_back ({ file, maxSeconds, nullptr });
+            return jobs.size() - 1;
+        }
+    };
+
+    //==========================================================================
+    std::vector<int> grandLayersFor (Quality q)
     {
         switch (q)
         {
@@ -44,8 +92,8 @@ namespace
     }
 
     // Longest stretch of each note kept in memory. Piano notes decay to
-    // near-silence well before this; the tail is trimmed anyway (see below).
-    double maxSecondsFor (Quality q)
+    // near-silence well before this; the tail is trimmed anyway.
+    double grandMaxSecondsFor (Quality q)
     {
         switch (q)
         {
@@ -56,6 +104,80 @@ namespace
         return 20.0;
     }
 
+    Plan planGrand (const juce::File& dir, Quality quality)
+    {
+        Plan plan;
+        const auto layers = grandLayersFor (quality);
+        const auto maxSeconds = grandMaxSecondsFor (quality);
+
+        for (const auto& reg : salamander::regions)
+        {
+            int loVel = 1;
+
+            for (int layer : layers)
+            {
+                const auto file = dir.getChildFile (juce::String (reg.name) + "v" + juce::String (layer) + ".flac");
+                const auto hiVel = salamander::layerHiVelocity[(size_t) layer - 1];
+
+                Region r;
+                r.loKey = reg.loKey;
+                r.hiKey = reg.hiKey;
+                r.rootKey = reg.rootKey;
+                r.loVel = loVel;
+                r.hiVel = hiVel;
+                r.undamped = reg.undampedReleaseSec > 0.0f;
+                r.releaseSec = r.undamped ? reg.undampedReleaseSec : 0.35f;
+
+                plan.regions.push_back ({ r, plan.addJob (file, maxSeconds) });
+                loVel = hiVel + 1;
+            }
+        }
+
+        for (int key = salamander::lowestKey; key <= salamander::highestKey; ++key)
+        {
+            const auto file = dir.getChildFile ("rel" + juce::String (key - salamander::lowestKey + 1) + ".flac");
+            plan.releaseNoise.push_back ({ key, plan.addJob (file, 4.0) });
+        }
+
+        return plan;
+    }
+
+    Plan planRhodes (const juce::File& dir)
+    {
+        Plan plan;
+        const auto mapping = dir.getChildFile (rhodes::mappingFile);
+        const auto parsed = SfzReader::parseFile (mapping);
+
+        if (parsed.empty())
+            return plan;
+
+        // Widen the outermost regions so all 88 keys play.
+        int lowest = 127, highest = 0;
+        for (const auto& p : parsed)
+        {
+            lowest = std::min (lowest, p.loKey);
+            highest = std::max (highest, p.hiKey);
+        }
+
+        for (const auto& p : parsed)
+        {
+            Region r;
+            r.loKey = p.loKey == lowest ? std::min (p.loKey, rhodes::lowestKey) : p.loKey;
+            r.hiKey = p.hiKey == highest ? std::max (p.hiKey, rhodes::highestKey) : p.hiKey;
+            r.loVel = std::max (1, p.loVel);
+            r.hiVel = p.hiVel;
+            r.rootKey = p.rootKey;
+            r.releaseSec = p.releaseSec > 0.0f ? p.releaseSec : 0.3f;
+            r.gain = juce::Decibels::decibelsToGain (p.volumeDb);
+
+            // Rhodes notes can sustain a long time; 25 s covers the samples.
+            plan.regions.push_back ({ r, plan.addJob (mapping.getSiblingFile (p.sample), 25.0) });
+        }
+
+        return plan;
+    }
+
+    //==========================================================================
     // Decode a file into 16-bit stereo, trimming the near-silent tail.
     SampleData::Ptr decodeFile (juce::AudioFormatManager& formats,
                                 const juce::File& file,
@@ -124,18 +246,83 @@ namespace
         return data;
     }
 
-    struct Job
+    // Decode all jobs on a few worker threads. Returns false if aborted.
+    bool decodeAll (std::vector<Job>& jobs,
+                    const std::function<bool()>& shouldAbort,
+                    const std::function<void (float)>& onProgress)
     {
-        juce::File file;
-        double maxSeconds;
-        SampleData::Ptr result;
-    };
+        std::atomic<size_t> next { 0 };
+        std::atomic<size_t> done { 0 };
+        std::atomic<bool> aborted { false };
+
+        const auto hw = std::max (1u, std::thread::hardware_concurrency());
+        const auto numWorkers = (int) std::clamp (hw > 1 ? hw - 1 : 1u, 1u, 6u);
+
+        auto worker = [&]
+        {
+            juce::AudioFormatManager formats;
+            formats.registerBasicFormats();
+
+            for (;;)
+            {
+                if (aborted.load())
+                    return;
+
+                const auto index = next.fetch_add (1);
+                if (index >= jobs.size())
+                    return;
+
+                auto& job = jobs[index];
+                if (job.file.existsAsFile())
+                    job.result = decodeFile (formats, job.file, job.maxSeconds);
+
+                ++done;
+            }
+        };
+
+        std::vector<std::thread> threads;
+        for (int i = 0; i < numWorkers; ++i)
+            threads.emplace_back (worker);
+
+        while (done.load() < jobs.size())
+        {
+            if (shouldAbort && shouldAbort())
+            {
+                aborted = true;
+                break;
+            }
+
+            if (onProgress)
+                onProgress ((float) done.load() / (float) jobs.size());
+
+            std::this_thread::sleep_for (std::chrono::milliseconds (50));
+        }
+
+        for (auto& t : threads)
+            t.join();
+
+        return ! aborted;
+    }
 }
 
-juce::File SampleLoader::resolveSampleDir (const juce::File& folder)
+//==============================================================================
+juce::File SampleLoader::resolveSampleDir (const juce::File& folder, Instrument instrument)
 {
     if (! folder.isDirectory())
         return {};
+
+    if (instrument == Instrument::rhodes)
+    {
+        // Accept the downloaded repo folder, or the jRhodes3d-st folder inside it.
+        if (folder.getChildFile (rhodes::mappingFile).existsAsFile())
+            return folder;
+
+        auto nested = folder.getChildFile (rhodes::sampleSubfolder);
+        if (nested.getChildFile (rhodes::mappingFile).existsAsFile())
+            return nested;
+
+        return {};
+    }
 
     if (folder.getChildFile (salamander::probeFile).existsAsFile())
         return folder;
@@ -147,91 +334,28 @@ juce::File SampleLoader::resolveSampleDir (const juce::File& folder)
     return {};
 }
 
-juce::File SampleLoader::defaultFolder()
+juce::File SampleLoader::defaultFolder (Instrument instrument)
 {
     return juce::File::getSpecialLocation (juce::File::userMusicDirectory)
                .getChildFile ("Pianospace")
-               .getChildFile ("SalamanderGrandPiano");
+               .getChildFile (instrument == Instrument::rhodes ? "jRhodes3d" : "SalamanderGrandPiano");
 }
 
 std::unique_ptr<SampleSet> SampleLoader::load (const juce::File& folder,
+                                               Instrument instrument,
                                                Quality quality,
                                                std::function<bool()> shouldAbort,
                                                std::function<void (float)> onProgress)
 {
-    const auto dir = resolveSampleDir (folder);
+    const auto dir = resolveSampleDir (folder, instrument);
     if (dir == juce::File())
         return nullptr;
 
-    const auto layers = layersFor (quality);
-    const auto maxSeconds = maxSecondsFor (quality);
+    auto plan = instrument == Instrument::rhodes ? planRhodes (dir) : planGrand (dir, quality);
+    if (plan.jobs.empty())
+        return nullptr;
 
-    // Build the job list: notes first, then release noises.
-    std::vector<Job> jobs;
-    jobs.reserve (salamander::regions.size() * layers.size() + 88);
-
-    for (const auto& region : salamander::regions)
-        for (int layer : layers)
-            jobs.push_back ({ dir.getChildFile (juce::String (region.name) + "v" + juce::String (layer) + ".flac"),
-                              maxSeconds, nullptr });
-
-    const auto firstNoiseJob = jobs.size();
-    for (int key = salamander::lowestKey; key <= salamander::highestKey; ++key)
-        jobs.push_back ({ dir.getChildFile ("rel" + juce::String (key - salamander::lowestKey + 1) + ".flac"),
-                          4.0, nullptr });
-
-    // Decode in parallel.
-    std::atomic<size_t> next { 0 };
-    std::atomic<size_t> done { 0 };
-    std::atomic<bool> aborted { false };
-
-    const auto hw = std::max (1u, std::thread::hardware_concurrency());
-    const auto numWorkers = (int) std::clamp (hw > 1 ? hw - 1 : 1u, 1u, 6u);
-
-    auto worker = [&]
-    {
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-
-        for (;;)
-        {
-            if (aborted.load())
-                return;
-
-            const auto index = next.fetch_add (1);
-            if (index >= jobs.size())
-                return;
-
-            auto& job = jobs[index];
-            if (job.file.existsAsFile())
-                job.result = decodeFile (formats, job.file, job.maxSeconds);
-
-            ++done;
-        }
-    };
-
-    std::vector<std::thread> threads;
-    for (int i = 0; i < numWorkers; ++i)
-        threads.emplace_back (worker);
-
-    while (done.load() < jobs.size())
-    {
-        if (shouldAbort && shouldAbort())
-        {
-            aborted = true;
-            break;
-        }
-
-        if (onProgress)
-            onProgress ((float) done.load() / (float) jobs.size());
-
-        std::this_thread::sleep_for (std::chrono::milliseconds (50));
-    }
-
-    for (auto& t : threads)
-        t.join();
-
-    if (aborted)
+    if (! decodeAll (plan.jobs, shouldAbort, onProgress))
         return nullptr;
 
     if (onProgress)
@@ -239,46 +363,41 @@ std::unique_ptr<SampleSet> SampleLoader::load (const juce::File& folder,
 
     // Assemble the sample set.
     auto set = std::make_unique<SampleSet>();
-    size_t jobIndex = 0;
+    set->instrument = instrument;
+    set->sound = new InstrumentSound();
 
-    for (const auto& region : salamander::regions)
+    const auto firstNoiseJob = plan.releaseNoise.empty() ? plan.jobs.size() : plan.releaseNoise.front().second;
+
+    for (size_t i = 0; i < plan.jobs.size(); ++i)
     {
-        PianoSound::Ptr sound = new PianoSound();
-        sound->loKey = region.loKey;
-        sound->hiKey = region.hiKey;
-        sound->rootKey = region.rootKey;
-        sound->undampedReleaseSec = region.undampedReleaseSec;
-
-        for (int layer : layers)
-        {
-            auto& job = jobs[jobIndex++];
-
-            if (job.result == nullptr)
-            {
-                ++set->filesMissing;
-                continue;
-            }
-
-            ++set->filesLoaded;
-            set->bytes += job.result->bytes();
-            sound->layers.push_back ({ salamander::layerHiVelocity[(size_t) layer - 1], job.result });
-        }
-
-        if (! sound->layers.empty())
-            set->sounds.add (sound);
-    }
-
-    for (int key = salamander::lowestKey; key <= salamander::highestKey; ++key)
-    {
-        auto& job = jobs[firstNoiseJob + (size_t) (key - salamander::lowestKey)];
+        const auto& job = plan.jobs[i];
         if (job.result != nullptr)
-        {
             set->bytes += job.result->bytes();
-            set->releaseNoise[(size_t) key] = job.result;
+
+        if (i < firstNoiseJob) // count note samples only
+        {
+            if (job.result != nullptr) ++set->filesLoaded;
+            else                       ++set->filesMissing;
         }
     }
 
-    if (set->sounds.isEmpty())
+    for (auto& [region, jobIndex] : plan.regions)
+    {
+        auto& job = plan.jobs[jobIndex];
+        if (job.result == nullptr)
+            continue;
+
+        region.sample = job.result;
+        set->sound->regions.push_back (region);
+        set->sound->lowestKey = std::min (set->sound->lowestKey, region.loKey);
+        set->sound->highestKey = std::max (set->sound->highestKey, region.hiKey);
+    }
+
+    for (auto& [key, jobIndex] : plan.releaseNoise)
+        if (plan.jobs[jobIndex].result != nullptr)
+            set->releaseNoise[(size_t) key] = plan.jobs[jobIndex].result;
+
+    if (set->sound->regions.empty())
         return nullptr;
 
     return set;

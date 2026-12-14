@@ -29,7 +29,10 @@ set(PIANOSPACE_ENGINE_SOURCES
     Source/Engine/PianoEngine.h
     Source/Engine/SampleLoader.cpp
     Source/Engine/SampleLoader.h
-    Source/Engine/SalamanderMap.h)
+    Source/Engine/SalamanderMap.h
+    Source/Engine/RhodesMap.h
+    Source/Engine/SfzReader.cpp
+    Source/Engine/SfzReader.h)
 
 # ---------------------------------------------------------------------------
 # Plug-in
@@ -41,7 +44,7 @@ juce_add_plugin(Pianospace
     BUNDLE_ID                   "com.jonpape.pianospace"
     PLUGIN_MANUFACTURER_CODE    Jpap
     PLUGIN_CODE                 Psp1
-    DESCRIPTION                 "Sampled grand piano"
+    DESCRIPTION                 "Sampled grand piano and Rhodes"
     IS_SYNTH                    TRUE
     NEEDS_MIDI_INPUT            TRUE
     NEEDS_MIDI_OUTPUT           FALSE
@@ -73,6 +76,7 @@ target_link_libraries(Pianospace
     PRIVATE
         juce::juce_audio_utils
         juce::juce_audio_formats
+        juce::juce_dsp
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_lto_flags
@@ -100,6 +104,7 @@ if(PIANOSPACE_BUILD_TOOLS)
         PRIVATE
             juce::juce_audio_basics
             juce::juce_audio_formats
+            juce::juce_dsp
         PUBLIC
             juce::juce_recommended_config_flags
             juce::juce_recommended_warning_flags)

@@ -38,15 +38,16 @@ public:
 
     bool canPlaySound (juce::SynthesiserSound* s) override
     {
-        return dynamic_cast<PianoSound*> (s) != nullptr;
+        return dynamic_cast<InstrumentSound*> (s) != nullptr;
     }
 
     void startNote (int midiNote, float velocity, juce::SynthesiserSound* s, int) override
     {
-        auto* sound = static_cast<PianoSound*> (s);
+        auto* sound = static_cast<InstrumentSound*> (s);
         const int vel = juce::jlimit (1, 127, juce::roundToInt (velocity * 127.0f));
 
-        sample = sound->sampleForVelocity (vel);
+        const auto* region = sound->findRegion (midiNote, vel);
+        sample = region != nullptr ? region->sample : nullptr;
 
         if (sample == nullptr || sample->numFrames < 4)
         {
@@ -55,14 +56,17 @@ public:
             return;
         }
 
-        const double semitones = midiNote - sound->rootKey;
+        const double semitones = midiNote - region->rootKey;
         increment = std::pow (2.0, semitones / 12.0) * sample->sampleRate / getSampleRate();
         position = 0.0;
-        gain = velocityGain (velocity, params.dynamics) * headroom;
+        gain = velocityGain (velocity, params.dynamics) * region->gain * headroom;
 
-        const float release = sound->undampedReleaseSec > 0.0f
-                                ? std::max (sound->undampedReleaseSec, params.releaseSec)
-                                : params.releaseSec;
+        // The Release knob scales each region's own release time; its default
+        // (0.35 s) plays them as mapped. Undamped keys ring at least as long
+        // as they would on the real instrument.
+        const float scaled = region->releaseSec * (params.release / 0.35f);
+        const float release = region->undamped ? std::max (region->releaseSec, params.release)
+                                               : juce::jlimit (0.02f, 10.0f, scaled);
 
         adsr.setSampleRate (getSampleRate());
         adsr.setParameters ({ 0.001f, 0.0f, 1.0f, release });
@@ -190,7 +194,7 @@ PianoEngine::PianoEngine()
 
 PianoEngine::~PianoEngine() = default;
 
-void PianoEngine::prepare (double newSampleRate, int)
+void PianoEngine::prepare (double newSampleRate, int maxBlockSize)
 {
     sampleRate = newSampleRate;
     synth.setCurrentPlaybackSampleRate (sampleRate);
@@ -206,6 +210,21 @@ void PianoEngine::prepare (double newSampleRate, int)
 
     for (auto& p : noisePlayers)
         p.sample = nullptr;
+
+    // Rhodes amp: 2x oversampled saturation to keep aliasing down.
+    oversampler = std::make_unique<juce::dsp::Oversampling<float>> (
+        2, 1, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);
+    oversampler->initProcessing ((size_t) maxBlockSize);
+    oversampler->reset();
+    latencySamples = juce::roundToInt (oversampler->getLatencyInSamples());
+
+    driveAmount.reset (sampleRate * 2.0, 0.05);
+    driveAmount.setCurrentAndTargetValue (params.drive);
+    dcX[0] = dcX[1] = dcY[0] = dcY[1] = 0.0f;
+
+    tremDepth.reset (sampleRate, 0.05);
+    tremDepth.setCurrentAndTargetValue (params.tremDepth);
+    tremPhase = 0.0;
 }
 
 void PianoEngine::installSamples (std::unique_ptr<SampleSet> newSet)
@@ -225,8 +244,10 @@ void PianoEngine::installSamples (std::unique_ptr<SampleSet> newSet)
         synth.clearSounds();
 
         if (newSet != nullptr)
-            for (auto* sound : newSet->sounds)
-                synth.addSound (sound);
+        {
+            synth.addSound (newSet->sound.get());
+            instrument = newSet->instrument;
+        }
 
         old = std::move (sampleSet);
         sampleSet = std::move (newSet);
@@ -328,6 +349,85 @@ void PianoEngine::renderKeyNoise (juce::AudioBuffer<float>& buffer)
     }
 }
 
+void PianoEngine::processDrive (juce::AudioBuffer<float>& buffer)
+{
+    if (oversampler == nullptr)
+        return;
+
+    driveAmount.setTargetValue (params.drive);
+
+    juce::dsp::AudioBlock<float> block (buffer);
+    auto up = oversampler->processSamplesUp (block);
+
+    const int numChannels = (int) up.getNumChannels();
+    const int numSamples = (int) up.getNumSamples();
+
+    // Asymmetric tanh: the small bias adds the even harmonics that give a
+    // Rhodes its bark when you dig in. Normalised so quiet playing passes
+    // through at unity gain and only loud notes saturate.
+    constexpr float bias = 0.2f;
+    const float tb = std::tanh (bias);
+    const float slope = 1.0f - tb * tb;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const float d = driveAmount.getNextValue();
+        const float g = juce::Decibels::decibelsToGain (d * 30.0f);  // up to +30 dB into the "amp"
+        // Make-up gain fitted to keep RMS level steady as drive rises
+        // (measured on the Rhodes samples: ~0 dB at 20%, ~10 dB at 100%).
+        const float makeup = juce::Decibels::decibelsToGain (9.7f * std::pow (d, 2.6f));
+        const float norm = makeup / (g * slope);
+
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            auto* data = up.getChannelPointer ((size_t) ch);
+            data[i] = (std::tanh (g * data[i] + bias) - tb) * norm;
+        }
+    }
+
+    oversampler->processSamplesDown (block);
+
+    // DC blocker (~10 Hz) for the offset the asymmetry introduces.
+    const float r = 1.0f - (float) (juce::MathConstants<double>::twoPi * 10.0 / sampleRate);
+    for (int ch = 0; ch < std::min (2, buffer.getNumChannels()); ++ch)
+    {
+        auto* data = buffer.getWritePointer (ch);
+        for (int i = 0; i < buffer.getNumSamples(); ++i)
+        {
+            const float x = data[i];
+            const float y = x - dcX[ch] + r * dcY[ch];
+            dcX[ch] = x;
+            dcY[ch] = y;
+            data[i] = y;
+        }
+    }
+}
+
+void PianoEngine::processTremolo (juce::AudioBuffer<float>& buffer)
+{
+    tremDepth.setTargetValue (params.tremDepth);
+
+    if (! tremDepth.isSmoothing() && tremDepth.getTargetValue() < 0.001f)
+        return;
+
+    float* left = buffer.getWritePointer (0);
+    float* right = buffer.getWritePointer (1);
+    const double inc = juce::MathConstants<double>::twoPi * params.tremRate / sampleRate;
+
+    // Auto-pan: the sound swings between the speakers, as on a Suitcase Rhodes.
+    for (int i = 0; i < buffer.getNumSamples(); ++i)
+    {
+        const float depth = tremDepth.getNextValue();
+        const float s = (float) std::sin (tremPhase);
+        left[i]  *= 1.0f - depth * 0.5f * (1.0f + s);
+        right[i] *= 1.0f - depth * 0.5f * (1.0f - s);
+
+        tremPhase += inc;
+        if (tremPhase > juce::MathConstants<double>::twoPi)
+            tremPhase -= juce::MathConstants<double>::twoPi;
+    }
+}
+
 void PianoEngine::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     buffer.clear();
@@ -354,6 +454,15 @@ void PianoEngine::process (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& m
 
             renderKeyNoise (buffer);
         }
+    }
+
+    // Rhodes amp: drive, then the suitcase-style stereo tremolo
+    if (instrument.load() == Instrument::rhodes)
+    {
+        processDrive (buffer);
+
+        if (buffer.getNumChannels() >= 2)
+            processTremolo (buffer);
     }
 
     if (buffer.getNumChannels() < 2)

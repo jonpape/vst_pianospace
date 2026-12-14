@@ -24,19 +24,28 @@ private:
     void timerCallback() override;
     void chooseFolder();
     void addKnob (Knob& knob, const juce::String& paramId, const juce::String& name);
+    void updateForInstrument();
+    std::vector<Knob*> visibleKnobs();
 
     PianospaceProcessor& processor;
     PianospaceLookAndFeel lnf;
 
-    Knob volume, tone, dynamics, release, keyNoise, room;
+    // Shared
+    Knob volume, tone, dynamics, release, room;
+    // Grand
+    Knob keyNoise;
+    // Rhodes
+    Knob drive, tremRate, tremDepth;
 
+    juce::ComboBox instrumentBox;
+    juce::ComboBox qualityBox;
     juce::TextButton folderButton { "Samples folder..." };
     juce::TextButton helpButton { "Get samples" };
-    juce::ComboBox qualityBox;
     juce::Label statusLabel;
 
     std::unique_ptr<juce::FileChooser> chooser;
     PianospaceProcessor::LoadState lastState = PianospaceProcessor::LoadState::idle;
+    pianospace::Instrument shownInstrument = pianospace::Instrument::grand;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (PianospaceEditor)
 };

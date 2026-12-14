@@ -40,6 +40,10 @@ public:
     //==========================================================================
     juce::AudioProcessorValueTreeState& getParameters() noexcept { return apvts; }
 
+    pianospace::Instrument getInstrument() const;
+    void setInstrument (pianospace::Instrument i);
+
+    // Sample folder for the current instrument.
     juce::File getSampleFolder() const;
     void setSampleFolder (const juce::File& folder);
 
@@ -58,6 +62,7 @@ private:
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void requestLoad();
+    static juce::Identifier folderPropertyFor (pianospace::Instrument i);
     void setStatus (LoadState s, const juce::String& text);
 
     juce::AudioProcessorValueTreeState apvts;
@@ -69,6 +74,9 @@ private:
     std::atomic<float>* release = nullptr;
     std::atomic<float>* keyNoise = nullptr;
     std::atomic<float>* room = nullptr;
+    std::atomic<float>* drive = nullptr;
+    std::atomic<float>* tremRate = nullptr;
+    std::atomic<float>* tremDepth = nullptr;
 
     std::unique_ptr<LoaderThread> loader;
     bool loadRequested = false;

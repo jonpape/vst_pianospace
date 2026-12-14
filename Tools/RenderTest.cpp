@@ -1,6 +1,8 @@
 // Offline render test for the Pianospace engine.
 //
-//   pianospace-render <sample-folder> <out.wav> [light|standard|full]
+//   pianospace-render <sample-folder> <out.wav> [grand|rhodes] [light|standard|full] [param=value ...]
+//
+// Params: drive, tremdepth, tremrate, room, tone, dynamics, release, volume
 //
 // Loads the samples, plays a short passage (scale across velocities, a
 // pedalled chord, staccato top notes, a low octave) and writes a WAV file.
@@ -16,23 +18,44 @@ int main (int argc, char* argv[])
 {
     if (argc < 3)
     {
-        std::cerr << "usage: pianospace-render <sample-folder> <out.wav> [light|standard|full]\n";
+        std::cerr << "usage: pianospace-render <sample-folder> <out.wav> [grand|rhodes] [light|standard|full] [param=value ...]\n";
         return 1;
     }
 
     const juce::File folder (juce::File::getCurrentWorkingDirectory().getChildFile (argv[1]));
     const juce::File outFile (juce::File::getCurrentWorkingDirectory().getChildFile (argv[2]));
 
+    auto instrument = Instrument::grand;
     auto quality = Quality::light;
-    if (argc > 3)
+    EngineParams params;
+
+    for (int i = 3; i < argc; ++i)
     {
-        const juce::String q (argv[3]);
-        if (q == "standard") quality = Quality::standard;
-        if (q == "full")     quality = Quality::full;
+        const juce::String arg (argv[i]);
+
+        if (arg == "grand")         instrument = Instrument::grand;
+        else if (arg == "rhodes")   instrument = Instrument::rhodes;
+        else if (arg == "light")    quality = Quality::light;
+        else if (arg == "standard") quality = Quality::standard;
+        else if (arg == "full")     quality = Quality::full;
+        else if (arg.contains ("="))
+        {
+            const auto key = arg.upToFirstOccurrenceOf ("=", false, false);
+            const auto value = arg.fromFirstOccurrenceOf ("=", false, false).getFloatValue();
+
+            if (key == "drive")          params.drive = value;
+            else if (key == "tremdepth") params.tremDepth = value;
+            else if (key == "tremrate")  params.tremRate = value;
+            else if (key == "room")      params.room = value;
+            else if (key == "tone")      params.tone = value;
+            else if (key == "dynamics")  params.dynamics = value;
+            else if (key == "release")   params.release = value;
+            else if (key == "volume")    params.volumeDb = value;
+        }
     }
 
     const auto t0 = juce::Time::getMillisecondCounterHiRes();
-    auto set = SampleLoader::load (folder, quality, {}, {});
+    auto set = SampleLoader::load (folder, instrument, quality, {}, {});
     const auto t1 = juce::Time::getMillisecondCounterHiRes();
 
     if (set == nullptr)
@@ -52,7 +75,7 @@ int main (int argc, char* argv[])
     PianoEngine engine;
     engine.prepare (sr, block);
     engine.installSamples (std::move (set));
-    engine.setParams ({});
+    engine.setParams (params);
 
     // Build the test passage.
     juce::MidiBuffer all;

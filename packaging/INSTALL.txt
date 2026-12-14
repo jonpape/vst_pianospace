@@ -18,14 +18,16 @@ PIANOSPACE - INSTALL (macOS)
 
    (Add /Applications/Pianospace.app to the end if you installed the app.)
 
-3. Get the piano samples (about 800 MB, one time)
+3. Get the samples (one time)
 
    In Terminal, from this folder:
 
-   ./get-samples.sh
+   ./get-samples.sh            both instruments (about 900 MB)
+   ./get-samples.sh grand      grand piano only (about 800 MB)
+   ./get-samples.sh rhodes     Rhodes only (about 90 MB)
 
-   They go to ~/Music/Pianospace/SalamanderGrandPiano, where Pianospace
-   looks by default. To keep them elsewhere, pass a folder to the script
+   They go to ~/Music/Pianospace, where Pianospace looks by default.
+   To keep them elsewhere, run  ./get-samples.sh all /path/to/folder
    and then use "Samples folder..." in the plug-in.
 
 4. Rescan in Ableton Live
@@ -34,4 +36,7 @@ PIANOSPACE - INSTALL (macOS)
    Plug-in System Folders", then click Rescan. Pianospace shows up under
    Plug-ins > Jon Pape.
 
-Samples: Salamander Grand Piano V3 by Alexander Holm, CC-BY 3.0.
+Samples:
+  Salamander Grand Piano V3 by Alexander Holm, CC BY 3.0.
+  jRhodes3d by Jeff Learman, CC BY 4.0
+  (https://github.com/sfzinstruments/jlearman.jRhodes3d).

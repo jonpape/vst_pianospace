@@ -4,8 +4,11 @@ using namespace pianospace;
 
 namespace
 {
-    constexpr int editorWidth = 760;
-    constexpr int editorHeight = 330;
+    constexpr int editorWidth = 820;
+    constexpr int editorHeight = 350;
+    constexpr int margin = 24;
+    constexpr int panelTop = 88;
+    constexpr int panelBottomSpace = 72;
 }
 
 PianospaceEditor::PianospaceEditor (PianospaceProcessor& p)
@@ -13,12 +16,24 @@ PianospaceEditor::PianospaceEditor (PianospaceProcessor& p)
 {
     setLookAndFeel (&lnf);
 
-    addKnob (volume,   "volume",   "Volume");
-    addKnob (tone,     "tone",     "Tone");
-    addKnob (dynamics, "dynamics", "Dynamics");
-    addKnob (release,  "release",  "Release");
-    addKnob (keyNoise, "keynoise", "Key Noise");
-    addKnob (room,     "room",     "Room");
+    addKnob (volume,    "volume",    "Volume");
+    addKnob (tone,      "tone",      "Tone");
+    addKnob (dynamics,  "dynamics",  "Dynamics");
+    addKnob (release,   "release",   "Release");
+    addKnob (keyNoise,  "keynoise",  "Key Noise");
+    addKnob (drive,     "drive",     "Drive");
+    addKnob (tremRate,  "tremrate",  "Trem Rate");
+    addKnob (tremDepth, "tremdepth", "Trem Depth");
+    addKnob (room,      "room",      "Room");
+
+    instrumentBox.addItemList (instrumentNames(), 1);
+    instrumentBox.setSelectedItemIndex ((int) processor.getInstrument(), juce::dontSendNotification);
+    instrumentBox.onChange = [this]
+    {
+        processor.setInstrument ((Instrument) instrumentBox.getSelectedItemIndex());
+        updateForInstrument();
+    };
+    addAndMakeVisible (instrumentBox);
 
     qualityBox.addItemList (qualityNames(), 1);
     qualityBox.setSelectedItemIndex ((int) processor.getQuality(), juce::dontSendNotification);
@@ -45,6 +60,7 @@ PianospaceEditor::PianospaceEditor (PianospaceProcessor& p)
     // samples are on their way even if the host hasn't started audio yet.
     processor.ensureSamplesRequested();
 
+    updateForInstrument();
     timerCallback();
     startTimerHz (10);
 }
@@ -59,7 +75,7 @@ void PianospaceEditor::addKnob (Knob& knob, const juce::String& paramId, const j
     // Parent the slider first so its text box is built with our look and feel.
     addAndMakeVisible (knob.slider);
     knob.slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-    knob.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 110, 20);
+    knob.slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 90, 20);
     knob.slider.setRotaryParameters (juce::degreesToRadians (225.0f), juce::degreesToRadians (495.0f), true);
 
     knob.label.setText (name.toUpperCase(), juce::dontSendNotification);
@@ -72,23 +88,55 @@ void PianospaceEditor::addKnob (Knob& knob, const juce::String& paramId, const j
         processor.getParameters(), paramId, knob.slider);
 }
 
+std::vector<PianospaceEditor::Knob*> PianospaceEditor::visibleKnobs()
+{
+    if (shownInstrument == Instrument::rhodes)
+        return { &volume, &tone, &dynamics, &release, &drive, &tremRate, &tremDepth, &room };
+
+    return { &volume, &tone, &dynamics, &release, &keyNoise, &room };
+}
+
+void PianospaceEditor::updateForInstrument()
+{
+    shownInstrument = processor.getInstrument();
+    const bool rhodes = shownInstrument == Instrument::rhodes;
+
+    keyNoise.slider.setVisible (! rhodes);
+    keyNoise.label.setVisible (! rhodes);
+
+    for (auto* k : { &drive, &tremRate, &tremDepth })
+    {
+        k->slider.setVisible (rhodes);
+        k->label.setVisible (rhodes);
+    }
+
+    qualityBox.setVisible (! rhodes);
+
+    if (instrumentBox.getSelectedItemIndex() != (int) shownInstrument)
+        instrumentBox.setSelectedItemIndex ((int) shownInstrument, juce::dontSendNotification);
+
+    resized();
+    repaint();
+}
+
 void PianospaceEditor::paint (juce::Graphics& g)
 {
     g.fillAll (colours::background);
 
-    auto area = getLocalBounds().reduced (24, 18);
-    auto header = area.removeFromTop (44);
+    auto header = getLocalBounds().reduced (margin, 0).withTrimmedTop (16).withHeight (52);
 
     g.setColour (colours::text);
     g.setFont (juce::Font (juce::FontOptions (26.0f, juce::Font::bold)));
-    g.drawText ("Pianospace", header.removeFromLeft (190), juce::Justification::centredLeft);
+    g.drawText ("Pianospace", header.removeFromTop (32), juce::Justification::centredLeft);
 
     g.setColour (colours::textDim);
     g.setFont (juce::Font (juce::FontOptions (13.0f)));
-    g.drawText ("Salamander Grand  |  Yamaha C5", header.withTrimmedRight (320), juce::Justification::centredLeft);
+    g.drawText (shownInstrument == Instrument::rhodes ? "Rhodes Mark I Stage 73  |  jRhodes3d"
+                                                      : "Yamaha C5 grand  |  Salamander Grand Piano",
+                header, juce::Justification::centredLeft);
 
     // Knob panel
-    auto panel = getLocalBounds().reduced (24, 0).withTrimmedTop (74).withTrimmedBottom (72).toFloat();
+    auto panel = getLocalBounds().reduced (margin, 0).withTrimmedTop (panelTop).withTrimmedBottom (panelBottomSpace).toFloat();
     g.setColour (colours::panel);
     g.fillRoundedRectangle (panel, 10.0f);
     g.setColour (colours::outline);
@@ -97,7 +145,7 @@ void PianospaceEditor::paint (juce::Graphics& g)
     // Progress bar while loading
     if (processor.getLoadState() == PianospaceProcessor::LoadState::loading)
     {
-        auto bar = getLocalBounds().reduced (24, 0).removeFromBottom (14).withTrimmedBottom (8).toFloat();
+        auto bar = getLocalBounds().reduced (margin, 0).removeFromBottom (14).withTrimmedBottom (8).toFloat();
         g.setColour (colours::track);
         g.fillRoundedRectangle (bar, 3.0f);
         g.setColour (colours::accent);
@@ -107,29 +155,34 @@ void PianospaceEditor::paint (juce::Graphics& g)
 
 void PianospaceEditor::resized()
 {
-    auto area = getLocalBounds().reduced (24, 18);
+    // Header controls: instrument, quality (grand only), folder. Positions
+    // stay fixed when switching instruments so nothing jumps around.
+    auto controls = getLocalBounds().reduced (margin, 0).withTrimmedTop (16).withHeight (52)
+                        .removeFromRight (480).withSizeKeepingCentre (480, 30);
 
-    // Header controls, right-aligned
-    auto header = area.removeFromTop (44);
-    auto controls = header.removeFromRight (310).withSizeKeepingCentre (310, 30);
+    instrumentBox.setBounds (controls.removeFromLeft (150));
+    controls.removeFromLeft (10);
     qualityBox.setBounds (controls.removeFromLeft (170));
     controls.removeFromLeft (10);
     folderButton.setBounds (controls);
 
     // Knobs
-    auto panel = getLocalBounds().reduced (24, 0).withTrimmedTop (74).withTrimmedBottom (72).reduced (12, 14);
-    Knob* knobs[] = { &volume, &tone, &dynamics, &release, &keyNoise, &room };
-    const int w = panel.getWidth() / 6;
+    auto panel = getLocalBounds().reduced (margin, 0)
+                     .withTrimmedTop (panelTop).withTrimmedBottom (panelBottomSpace)
+                     .reduced (10, 14);
+
+    const auto knobs = visibleKnobs();
+    const int w = panel.getWidth() / (int) knobs.size();
 
     for (auto* k : knobs)
     {
         auto col = panel.removeFromLeft (w);
         k->label.setBounds (col.removeFromTop (20));
-        k->slider.setBounds (col.reduced (4, 0));
+        k->slider.setBounds (col.reduced (2, 0));
     }
 
     // Status line, with the "Get samples" link on the right when needed
-    auto status = getLocalBounds().reduced (24, 0).removeFromBottom (62).withTrimmedBottom (22);
+    auto status = getLocalBounds().reduced (margin, 0).removeFromBottom (62).withTrimmedBottom (22);
     helpButton.setBounds (status.removeFromRight (120).withSizeKeepingCentre (120, 28));
     statusLabel.setBounds (status);
 }
@@ -138,6 +191,9 @@ void PianospaceEditor::timerCallback()
 {
     using LS = PianospaceProcessor::LoadState;
     const auto state = processor.getLoadState();
+
+    if (processor.getInstrument() != shownInstrument)
+        updateForInstrument();
 
     juce::String text = processor.getStatusText();
     if (state == LS::loading)
@@ -165,7 +221,11 @@ void PianospaceEditor::chooseFolder()
     if (! start.isDirectory())
         start = juce::File::getSpecialLocation (juce::File::userMusicDirectory);
 
-    chooser = std::make_unique<juce::FileChooser> ("Choose the Salamander Grand Piano folder", start);
+    const auto title = processor.getInstrument() == Instrument::rhodes
+                           ? "Choose the jRhodes3d folder"
+                           : "Choose the Salamander Grand Piano folder";
+
+    chooser = std::make_unique<juce::FileChooser> (title, start);
 
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                           [this] (const juce::FileChooser& fc)
